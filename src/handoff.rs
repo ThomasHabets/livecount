@@ -37,11 +37,17 @@ pub struct PrefixedIo<T> {
 }
 
 impl<T> PrefixedIo<T> {
-    fn new(inner: T, prefix: Vec<u8>) -> Self {
+    pub fn new(inner: T, prefix: Vec<u8>) -> Self {
         Self {
             prefix: Cursor::new(prefix),
             inner,
         }
+    }
+}
+
+impl PrefixedTcpStream {
+    pub fn peer_addr(&self) -> io::Result<std::net::SocketAddr> {
+        self.inner.peer_addr()
     }
 }
 
@@ -407,6 +413,74 @@ mod tests {
         let mut out = String::new();
         stream.read_to_string(&mut out).await.unwrap();
         assert_eq!(out, "hello world");
+    }
+
+    #[tokio::test]
+    async fn serves_http_and_websocket_over_handoff() {
+        use futures_util::{SinkExt, StreamExt};
+        use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message};
+
+        let (control_tx, control_rx) = StdUnixDatagram::pair().unwrap();
+        control_rx.set_nonblocking(true).unwrap();
+        let control_rx = tokio::net::UnixDatagram::from_std(control_rx).unwrap();
+        let routes = crate::filters::livecount(std::sync::Arc::new(crate::Registry::new()));
+        let task = tokio::spawn(crate::server::run(routes, super::incoming(control_rx)));
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            let (client, server) = tcp_pair();
+            client.set_nonblocking(true).unwrap();
+            let mut client = tokio::net::TcpStream::from_std(client).unwrap();
+            send_fd_with_data(
+                control_tx.as_raw_fd(),
+                server.as_raw_fd(),
+                b"GET /livecount/",
+            )
+            .unwrap();
+            drop(server);
+            client
+                .write_all(b"health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+                .await
+                .unwrap();
+            let mut response = String::new();
+            client.read_to_string(&mut response).await.unwrap();
+            assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+            assert!(response.contains("Live counter:"));
+
+            let (client, server) = tcp_pair();
+            client.set_nonblocking(true).unwrap();
+            server.set_nonblocking(true).unwrap();
+            let client = tokio::net::TcpStream::from_std(client).unwrap();
+            let mut server = tokio::net::TcpStream::from_std(server).unwrap();
+            let mut request = "ws://localhost/livecount/ws?l=https%3A%2F%2Fexample.test%2Fpage"
+                .into_client_request()
+                .unwrap();
+            request
+                .headers_mut()
+                .insert("origin", "https://example.test".parse().unwrap());
+            let (handshake, ()) =
+                tokio::join!(tokio_tungstenite::client_async(request, client), async {
+                    // Mimic the router consuming a prefix of the upgrade request.
+                    let mut prefix = [0; 4];
+                    server.read_exact(&mut prefix).await.unwrap();
+                    assert_eq!(&prefix, b"GET ");
+                    let server = server.into_std().unwrap();
+                    send_fd_with_data(control_tx.as_raw_fd(), server.as_raw_fd(), &prefix).unwrap();
+                });
+            let (mut websocket, response) = handshake.unwrap();
+            assert_eq!(response.status(), 101);
+            let count = websocket.next().await.unwrap().unwrap();
+            assert_eq!(count.to_text().unwrap(), "1");
+            websocket
+                .send(Message::Ping(b"test".to_vec().into()))
+                .await
+                .unwrap();
+            let pong = websocket.next().await.unwrap().unwrap();
+            assert_eq!(pong, Message::Pong(b"test".to_vec().into()));
+            websocket.close(None).await.unwrap();
+        })
+        .await;
+        task.abort();
+        result.expect("HTTP/WebSocket handoff timed out");
     }
 
     #[tokio::test]

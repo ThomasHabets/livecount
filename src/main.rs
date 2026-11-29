@@ -11,6 +11,7 @@ use warp::Filter;
 mod filters;
 mod handoff;
 mod registry;
+mod server;
 
 use registry::Registry;
 
@@ -38,7 +39,7 @@ struct Opt {
     #[arg(short, long = "timestamp")]
     ts: Option<stderrlog::Timestamp>,
 
-    /// Listen directly on TCP/TLS at this address.
+    /// Listen for plain HTTP directly on TCP at this address.
     #[arg(long)]
     listen: Option<std::net::SocketAddr>,
 
@@ -53,14 +54,6 @@ struct Opt {
     /// Change the Unix socket mode after binding, parsed as octal.
     #[arg(long, value_parser = parse_octal_mode, requires = "unix_listen")]
     unix_listen_mode: Option<u32>,
-
-    /// TLS certificate for the direct TCP listener.
-    #[arg(long)]
-    cert: Option<PathBuf>,
-
-    /// TLS private key for the direct TCP listener.
-    #[arg(long)]
-    key: Option<PathBuf>,
 }
 
 fn parse_octal_mode(value: &str) -> std::result::Result<u32, String> {
@@ -130,23 +123,18 @@ async fn main() -> Result<()> {
         .or(warp::path!("livecount" / "metrics").and_then(metrics_handler));
     let routes = api.with(warp::log("livecount"));
 
-    let tcp = if let Some(listen) = opt.listen {
-        let cert = opt
-            .cert
-            .clone()
-            .context("--cert is required when --listen is used")?;
-        let key = opt
-            .key
-            .clone()
-            .context("--key is required when --listen is used")?;
-        Some((listen, cert, key))
-    } else {
-        None
-    };
-
-    if opt.unix_listen.is_none() && tcp.is_none() {
+    if opt.unix_listen.is_none() && opt.listen.is_none() {
         bail!("at least one of --unix-listen or --listen must be specified");
     }
+
+    let tcp = match opt.listen {
+        Some(addr) => Some(
+            tokio::net::TcpListener::bind(addr)
+                .await
+                .with_context(|| format!("failed to bind TCP listener {addr}"))?,
+        ),
+        None => None,
+    };
 
     let unix = opt
         .unix_listen
@@ -170,38 +158,24 @@ async fn main() -> Result<()> {
         .transpose()?;
 
     match (unix, tcp) {
-        (Some((path, listener)), Some((listen, cert, key))) => {
+        (Some((path, listener)), Some(tcp)) => {
             info!("Listening for socket handoffs on {}", path.display());
-            info!("Listening directly on TCP/TLS at {listen}");
-            let unix_server = warp::serve(routes.clone()).run_incoming(handoff::incoming(listener));
-            let tcp_server = warp::serve(routes)
-                .tls()
-                .cert_path(cert)
-                .key_path(key)
-                .run(listen);
+            info!("Listening directly on plain HTTP at {}", tcp.local_addr()?);
+            let unix_server = server::run(routes.clone(), handoff::incoming(listener));
+            let tcp_server = server::run(routes, server::tcp_incoming(tcp));
             tokio::join!(unix_server, tcp_server);
         }
         (Some((path, listener)), None) => {
             info!("Listening for socket handoffs on {}", path.display());
-            warp::serve(routes)
-                .run_incoming(handoff::incoming(listener))
-                .await;
+            server::run(routes, handoff::incoming(listener)).await;
         }
-        (None, Some((listen, cert, key))) => {
-            info!("Listening directly on TCP/TLS at {listen}");
-            warp::serve(routes)
-                .tls()
-                .cert_path(cert)
-                .key_path(key)
-                .run(listen)
-                .await;
+        (None, Some(tcp)) => {
+            info!("Listening directly on plain HTTP at {}", tcp.local_addr()?);
+            server::run(routes, server::tcp_incoming(tcp)).await;
         }
         (None, None) => unreachable!("listener configuration was already validated"),
     }
 
-    // Plain HTTP serving.
-    // warp::serve(routes).run(opt.listen).await;
-    // reg.to_owned().stop().await.expect("failed to stop()");
     Ok(())
 }
 

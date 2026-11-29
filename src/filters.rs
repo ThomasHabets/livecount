@@ -316,7 +316,7 @@ async fn livecount_ws_map_upgrade(
             TIMEOUTS.with_label_values(&["ping"]).inc();
             let nanos = (std::time::Instant::now() - *THE_PAST).as_nanos();
             match to_client_tx
-                .send(Message::ping(format!("livecount {nanos}").as_bytes()))
+                .send(Message::ping(format!("livecount {nanos}")))
                 .await
             {
                 Err(e) => {
@@ -393,17 +393,24 @@ fn livecount_ws(
     debug!("livecount_ws()");
     warp::path!("livecount" / "ws")
         .and(warp::ws())
-        .and(warp::addr::remote())
+        .and(warp::ext::optional::<crate::server::PeerAddr>())
         .and(warp::header::optional::<String>("origin"))
         .and(warp::filters::header::headers_cloned())
         .and(warp::query::<HashMap<String, String>>())
         .map(
             move |ws: warp::ws::Ws,
-                  remote: Option<std::net::SocketAddr>,
+                  remote: Option<crate::server::PeerAddr>,
                   origin: Option<String>,
                   heads,
                   querymap: HashMap<String, String>| {
-                livecount_ws_map(ws, remote, origin, heads, querymap, inreg.clone())
+                livecount_ws_map(
+                    ws,
+                    remote.map(|addr| addr.0),
+                    origin,
+                    heads,
+                    querymap,
+                    inreg.clone(),
+                )
             },
         )
 }

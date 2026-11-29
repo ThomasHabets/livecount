@@ -28,9 +28,11 @@ x86-64 binary archive. The repository must allow Actions to push to `main`.
 
 There are two modes to run in.
 
-### Mode 1: Listen on a TCP port and run TLS
+### Mode 1: Listen for plain HTTP on a TCP port
 
-`livecount --listen '[::1]:8000' --cert cert.pem --key key.pem`
+`livecount --listen '[::1]:8000'`
+
+TLS is terminated by sni-router. Livecount no longer accepts `--cert` or `--key`.
 
 ### Mode 2: Listen on a unix datagram socket for fd passing
 
@@ -57,6 +59,5 @@ Prometheus metrics.
 
 ## TODO
 
-* Either upgrade to warp 0.4, or throw it out and only use hyper.
 * Clean up all the logic. This was literally my first Rust program, so it's a
   bit shit.
