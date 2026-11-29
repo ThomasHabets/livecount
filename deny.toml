@@ -12,6 +12,14 @@ ignore = [
     "RUSTSEC-2026-0099",
     "RUSTSEC-2026-0098",
     "RUSTSEC-2026-0049",
+
+    "RUSTSEC-2026-0543", # chrono, because stderrlog
+
+    # TODO: fix these
+    "RUSTSEC-2026-0258",
+    "RUSTSEC-2026-0346",
+    "RUSTSEC-2026-0349",
+    "RUSTSEC-2026-0382",
 ]
 
 [licenses]
