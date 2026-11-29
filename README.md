@@ -9,6 +9,14 @@ Normally: `cargo build --release`.
 
 Completely static: `cargo build --target x86_64-unknown-linux-musl --release`
 
+## Development checks and releases
+
+Install `tickbox` and `cargo-deny` with `cargo install --locked tickbox cargo-deny`.
+Install the Git hook with `ln -s ../../extra/pre-commit .git/hooks/pre-commit`
+(the hook also uses `schedtool`). It runs checks against the staged changes.
+To check the working tree directly, run
+`NODIFF=true tickbox --dir tickbox/pre-commit`.
+
 ## Listening
 
 There are two modes to run in.
