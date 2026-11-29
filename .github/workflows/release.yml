@@ -1,0 +1,102 @@
+name: Release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release (leave blank for the next patch version)
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  checks:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      actions: read
+    steps:
+      - name: Require main
+        run: test "$GITHUB_REF" = refs/heads/main
+      - name: Require successful commit checks
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          run_id="$(gh run list --repo "$GITHUB_REPOSITORY" \
+            --workflow tests.yml --branch main --event push \
+            --commit "$GITHUB_SHA" --limit 1 \
+            --json databaseId --jq '.[0].databaseId // empty')"
+          if [ -z "$run_id" ]; then
+            echo "::error::No tests workflow found for commit $GITHUB_SHA"
+            exit 1
+          fi
+          gh run watch "$run_id" --repo "$GITHUB_REPOSITORY" --exit-status --interval 30
+          conclusion="$(gh run view "$run_id" --repo "$GITHUB_REPOSITORY" \
+            --json conclusion --jq '.conclusion')"
+          test "$conclusion" = success
+
+  release:
+    needs: checks
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+          ref: ${{ github.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Bump version
+        id: version
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          import re
+          import tomllib
+          from pathlib import Path
+
+          manifest = Path("Cargo.toml")
+          current = tomllib.loads(manifest.read_text())["package"]["version"]
+          parts = tuple(map(int, current.split(".")))
+          version = os.environ["RELEASE_VERSION"] or f"{parts[0]}.{parts[1]}.{parts[2] + 1}"
+          if not re.fullmatch(r"(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)", version):
+              raise SystemExit("Version must be MAJOR.MINOR.PATCH")
+          if tuple(map(int, version.split("."))) <= parts:
+              raise SystemExit("Release version must be newer than the current version")
+          manifest.write_text(manifest.read_text().replace(
+              f'version = "{current}"', f'version = "{version}"', 1))
+          with open(os.environ["GITHUB_OUTPUT"], "a") as output:
+              print(f"tag=v{version}", file=output)
+          PY
+          cargo check
+      - name: Commit and tag release
+        env:
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          git commit -m "Bump version to ${RELEASE_TAG#v}"
+          git tag "$RELEASE_TAG"
+      - name: Build and test release
+        run: |
+          cargo build --locked --release
+          cargo test --locked --workspace
+          tar -czf livecount-x86_64-unknown-linux-gnu.tar.gz -C target/release livecount
+      - name: Push and create GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_TAG: ${{ steps.version.outputs.tag }}
+        run: |
+          git push --atomic origin HEAD:refs/heads/main "refs/tags/$RELEASE_TAG"
+          gh release create "$RELEASE_TAG" \
+            --verify-tag --generate-notes \
+            livecount-x86_64-unknown-linux-gnu.tar.gz

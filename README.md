@@ -17,6 +17,13 @@ Install the Git hook with `ln -s ../../extra/pre-commit .git/hooks/pre-commit`
 To check the working tree directly, run
 `NODIFF=true tickbox --dir tickbox/pre-commit`.
 
+GitHub Actions runs the same checks for pushes and pull requests to `main`.
+Run the Release workflow manually on `main` after CI passes. Leave the version
+blank to bump the patch version, or supply a newer `MAJOR.MINOR.PATCH` version.
+The workflow updates Cargo.toml and Cargo.lock, builds and tests the release,
+pushes the version commit and tag, and creates a GitHub release with a Linux
+x86-64 binary archive. The repository must allow Actions to push to `main`.
+
 ## Listening
 
 There are two modes to run in.
