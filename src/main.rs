@@ -99,11 +99,21 @@ async fn metrics_handler() -> Result<impl warp::Reply, warp::Rejection> {
     Ok(res)
 }
 
+fn git_version() -> String {
+    let git = env!("GIT_VERSION");
+    if git.is_empty() {
+        "".to_string()
+    } else {
+        format!(" ({git})")
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<()> {
     println!(
-        "Livecount {} built with {} ({})",
-        env!("GIT_VERSION"),
+        "Livecount {}{} built with {} ({})",
+        env!("CARGO_PKG_VERSION"),
+        git_version(),
         env!("RUSTC_VERSION"),
         env!("BUILD_PROFILE")
     );
