@@ -3,6 +3,10 @@ name = "livecount"
 version = "0.2.1"
 edition = "2021"
 license = "MIT"
+authors = ["Thomas Habets <thomas@habets.se>"]
+repository = "https://github.com/ThomasHabets/livecount"
+description = "Count live viewers on a website"
+keywords = ["web"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
