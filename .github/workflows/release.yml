@@ -100,3 +100,5 @@ jobs:
           gh release create "$RELEASE_TAG" \
             --verify-tag --generate-notes \
             livecount-x86_64-unknown-linux-gnu.tar.gz
+      - name: Publish crate
+        run: cargo publish
