@@ -101,4 +101,6 @@ jobs:
             --verify-tag --generate-notes \
             livecount-x86_64-unknown-linux-gnu.tar.gz
       - name: Publish crate
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ secrets.CARGO_REGISTRY_TOKEN }}
         run: cargo publish
