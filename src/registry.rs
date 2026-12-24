@@ -84,28 +84,6 @@ pub static WS_RX_TYPE: LazyLock<IntCounterVec> = LazyLock::new(|| {
     metric
 });
 
-#[cfg(test)]
-mod tests {
-    use crate::Registry;
-
-    #[tokio::test]
-    async fn it_works() {
-        let reg = Registry::new();
-        let mut h1 = reg.register("foo").await.unwrap();
-        assert_eq!(1, h1.next().await.unwrap());
-        reg.stop().await.unwrap();
-    }
-
-    #[tokio::test]
-    async fn can_create_multiple_registries() {
-        let reg1 = Registry::new();
-        let reg2 = Registry::new();
-
-        reg1.stop().await.unwrap();
-        reg2.stop().await.unwrap();
-    }
-}
-
 #[derive(Debug)]
 pub struct Handle {
     id: u64,
@@ -150,6 +128,13 @@ impl Registry {
         Registry {
             ch: tx.clone(),
             _join: tokio::spawn(async move { Self::main(tx.clone(), rx).await }),
+        }
+    }
+
+    fn set_page_active(key: &str, count: usize) {
+        match i64::try_from(count) {
+            Ok(v) => PAGE_ACTIVE.with_label_values(&[key]).set(v),
+            Err(e) => error!("Failed to convert {count} to i64 for page_active: {e}"),
         }
     }
 
@@ -209,10 +194,7 @@ impl Registry {
 
                     let count = entry.len();
                     TOTAL_ACTIVE.set(i64::try_from(tx_map.len()).unwrap());
-                    match i64::try_from(count) {
-                        Ok(v) => PAGE_ACTIVE.with_label_values(&[&key]).set(v),
-                        Err(e) => error!("Failed to convert {count} to i64 in register: {e}"),
-                    }
+                    Self::set_page_active(&key, count);
                     Self::publish(&tx_map, entry, u64::try_from(count).unwrap()).await;
                     if let Err(err) = ch.send(handle).await {
                         warn!("Failed to send handle back during register(): {}", err);
@@ -221,36 +203,23 @@ impl Registry {
                 Some(Request::Unregister(handle)) => {
                     debug!("Unregistering {}", handle.id);
                     let key = handle.key;
-                    let k2 = key.clone();
                     tx_map.remove(&handle.id);
-                    let remaining = u64::try_from(
-                        key_map
-                            .entry(key.clone())
-                            .and_modify(|e| {
-                                e.remove(&handle.id);
-                            })
-                            .or_default()
-                            .len(),
-                    )
-                    .expect("TODO");
+                    let Some(entry) = key_map.get_mut(&key) else {
+                        warn!("Missing page during unregister: {key}");
+                        continue;
+                    };
+                    entry.remove(&handle.id);
+                    let remaining = entry.len();
                     if remaining == 0 {
-                        key_map.remove(&k2);
-                    } else {
-                        match key_map.get(&k2) {
-                            Some(set) => {
-                                Self::publish(&tx_map, set, remaining).await;
-                            }
-                            None => {
-                                warn!("CAN'T HAPPEN: Double unregister??")
-                            }
+                        key_map.remove(&key);
+                        if let Err(err) = PAGE_ACTIVE.remove_label_values(&[&key]) {
+                            warn!("Failed to remove page_active for {key}: {err}");
                         }
+                    } else {
+                        Self::set_page_active(&key, remaining);
+                        Self::publish(&tx_map, entry, u64::try_from(remaining).unwrap()).await;
                     }
                     debug!("After unregister: {} active connections", tx_map.len());
-                    // TODO: if 0, remove from map.
-                    match i64::try_from(remaining) {
-                        Ok(v) => PAGE_ACTIVE.with_label_values(&[&key]).set(v),
-                        Err(e) => error!("Failed to convert {remaining} to i64 in unregister: {e}"),
-                    }
                     TOTAL_ACTIVE.set(i64::try_from(tx_map.len()).unwrap());
                 }
                 #[cfg(test)]
@@ -289,5 +258,69 @@ impl Registry {
     pub async fn stop(self) -> Result<(), tokio::task::JoinError> {
         self.send(Request::Stop).await.expect("TODO");
         self._join.await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::Registry;
+
+    fn page_active(page: &str) -> Option<f64> {
+        let families = super::REGISTRY.gather();
+        families
+            .iter()
+            .find(|family| family.name() == "page_active")?
+            .get_metric()
+            .iter()
+            .find(|metric| {
+                metric
+                    .get_label()
+                    .iter()
+                    .any(|label| label.name() == "page" && label.value() == page)
+            })
+            .map(|metric| metric.get_gauge().value())
+    }
+
+    #[tokio::test]
+    async fn removes_and_recreates_page_gauge() {
+        let reg = Registry::new();
+        let page = "gauge-lifecycle";
+        let mut first = reg.register(page).await.unwrap();
+        assert_eq!(first.next().await, Some(1));
+        let second = reg.register(page).await.unwrap();
+        assert_eq!(first.next().await, Some(2));
+        assert_eq!(page_active(page), Some(2.0));
+
+        second.close().await;
+        assert_eq!(first.next().await, Some(1));
+        assert_eq!(page_active(page), Some(1.0));
+
+        first.close().await;
+        // A subsequent registration ensures the queued close has been processed.
+        let other = reg.register("gauge-other").await.unwrap();
+        assert_eq!(page_active(page), None);
+
+        let returning = reg.register(page).await.unwrap();
+        assert_eq!(page_active(page), Some(1.0));
+        returning.close().await;
+        other.close().await;
+        reg.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn it_works() {
+        let reg = Registry::new();
+        let mut h1 = reg.register("foo").await.unwrap();
+        assert_eq!(1, h1.next().await.unwrap());
+        reg.stop().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn can_create_multiple_registries() {
+        let reg1 = Registry::new();
+        let reg2 = Registry::new();
+
+        reg1.stop().await.unwrap();
+        reg2.stop().await.unwrap();
     }
 }
