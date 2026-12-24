@@ -401,10 +401,6 @@ impl Registry {
                     let count = entry.subscribers.len();
                     Self::set_page_active(&key, count);
                     if !overflow {
-                        if count == 1 {
-                            PUBLISHES_PREVENTED.with_label_values(&[&key]);
-                            UPDATES_PREVENTED.with_label_values(&[&key]);
-                        }
                         tx_map[&id]
                             .try_send(count as u64)
                             .expect("new subscriber channel is empty");
@@ -429,13 +425,6 @@ impl Registry {
                         entry.cancel(&key, &mut deadlines);
                         entry.set_throttle(&key, ThrottleState::Normal);
                         key_map.remove(&key);
-                        if max_pages.is_none() || key != OVERFLOW {
-                            for counter in [&*PUBLISHES_PREVENTED, &*UPDATES_PREVENTED] {
-                                if let Err(err) = counter.remove_label_values(&[&key]) {
-                                    warn!("Failed to remove throttling counter for {key}: {err}");
-                                }
-                            }
-                        }
                         if let Err(err) = PAGE_ACTIVE.remove_label_values(&[&key]) {
                             warn!("Failed to remove page_active for {key}: {err}");
                         }
@@ -491,6 +480,19 @@ impl Registry {
 #[cfg(test)]
 mod tests {
     use crate::Registry;
+
+    fn assert_no_prevention_counters(page: &str) {
+        assert!(!super::REGISTRY
+            .gather()
+            .iter()
+            .filter(|family| matches!(
+                family.name(),
+                "page_publishes_prevented_total" | "page_updates_prevented_total"
+            ))
+            .flat_map(|family| family.get_metric())
+            .flat_map(|metric| metric.get_label())
+            .any(|label| label.value() == page));
+    }
 
     fn page_active(page: &str) -> Option<f64> {
         let families = super::REGISTRY.gather();
@@ -560,6 +562,8 @@ mod tests {
         let mut a = reg.register("busy").await.unwrap();
         let mut b = reg.register("busy").await.unwrap();
         let mut c = reg.register("busy").await.unwrap();
+        // Deferring the first batch has not yet saved any deliveries.
+        assert_no_prevention_counters("busy");
         let mut d = reg.register("busy").await.unwrap();
         assert_eq!(a.ch.try_recv(), Ok(1));
         assert_eq!(a.ch.try_recv(), Ok(2));
@@ -611,26 +615,24 @@ mod tests {
             super::UPDATES_PREVENTED.with_label_values(&["busy"]).get(),
             2
         );
-        assert_eq!(
-            super::PUBLISHES_PREVENTED
-                .with_label_values(&["quiet"])
-                .get(),
-            0
-        );
+        assert_no_prevention_counters("quiet");
         for handle in [a, b, c, other, other2] {
             handle.close().await;
         }
+        let returning = reg.register("busy").await.unwrap();
+        assert_eq!(page_active("busy"), Some(1.0));
+        assert_eq!(
+            super::PUBLISHES_PREVENTED
+                .with_label_values(&["busy"])
+                .get(),
+            1
+        );
+        assert_eq!(
+            super::UPDATES_PREVENTED.with_label_values(&["busy"]).get(),
+            2
+        );
+        returning.close().await;
         reg.stop().await.unwrap();
-        assert!(!super::REGISTRY
-            .gather()
-            .iter()
-            .filter(|family| matches!(
-                family.name(),
-                "page_publishes_prevented_total" | "page_updates_prevented_total"
-            ))
-            .flat_map(|family| family.get_metric())
-            .flat_map(|metric| metric.get_label())
-            .any(|label| label.value() == "busy"));
     }
 
     #[tokio::test(start_paused = true)]
