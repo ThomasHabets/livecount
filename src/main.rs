@@ -15,13 +15,14 @@ mod server;
 
 use registry::Registry;
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, clap::ValueEnum)]
-pub enum LogLevel {
-    Error,
-    Warn,
-    Info,
-    Debug,
-    Trace,
+#[derive(Clone, Copy, Debug, clap::ValueEnum)]
+enum Timestamp {
+    Sec,
+    Ms,
+    Us,
+    Ns,
+    #[value(alias = "off")]
+    None,
 }
 
 #[derive(Parser, Debug)]
@@ -33,11 +34,11 @@ struct Opt {
 
     /// Verbose mode.
     #[arg(short, default_value = "info")]
-    verbose: LogLevel,
+    verbose: log::LevelFilter,
 
-    /// Timestamp (sec, ms, ns, none)
-    #[arg(short, long = "timestamp")]
-    ts: Option<stderrlog::Timestamp>,
+    /// Timestamp precision
+    #[arg(short, long = "timestamp", default_value = "sec")]
+    ts: Timestamp,
 
     /// Listen for plain HTTP directly on TCP at this address.
     #[arg(long)]
@@ -119,13 +120,25 @@ async fn main() -> Result<()> {
     );
 
     let opt = Opt::parse();
-    stderrlog::new()
-        .module(module_path!())
-        .quiet(opt.quiet)
-        .verbosity(opt.verbose as usize)
-        .timestamp(opt.ts.unwrap_or(stderrlog::Timestamp::Second))
-        .init()
-        .expect("Failed to initialize logging");
+    use env_logger::fmt::TimestampPrecision;
+    let precision = match opt.ts {
+        Timestamp::Sec => Some(TimestampPrecision::Seconds),
+        Timestamp::Ms => Some(TimestampPrecision::Millis),
+        Timestamp::Us => Some(TimestampPrecision::Micros),
+        Timestamp::Ns => Some(TimestampPrecision::Nanos),
+        Timestamp::None => None,
+    };
+    env_logger::Builder::new()
+        .filter_module(
+            module_path!(),
+            if opt.quiet {
+                log::LevelFilter::Off
+            } else {
+                opt.verbose
+            },
+        )
+        .format_timestamp(precision)
+        .init();
     info!("Running");
 
     let reg = Arc::new(Registry::new());
