@@ -381,10 +381,13 @@ fn livecount_ws_map(
         return websocket_error_response(&err);
     }
 
-    ws.on_upgrade(move |websocket| async move {
-        livecount_ws_map_upgrade(websocket, remote, &url, reg).await;
-    })
-    .into_response()
+    // The URL comes from the handshake. Only control frames need payloads.
+    ws.max_message_size(0)
+        .max_frame_size(125)
+        .on_upgrade(move |websocket| async move {
+            livecount_ws_map_upgrade(websocket, remote, &url, reg).await;
+        })
+        .into_response()
 }
 
 fn livecount_ws(
@@ -465,6 +468,37 @@ mod tests {
     use std::collections::HashMap;
 
     use super::{livecount_url_from_query, validate_origin, WsRequestError};
+
+    #[tokio::test]
+    async fn websocket_accepts_control_frames_but_rejects_data_payloads() {
+        use tokio::time::{timeout, Duration};
+        use warp::ws::Message;
+
+        let registry = std::sync::Arc::new(super::Registry::new(None));
+        for payload in [Message::text("x"), Message::binary(vec![1])] {
+            let mut client = warp::test::ws()
+                .path("/livecount/ws?l=https://example.org/limits")
+                .header("origin", "https://example.org")
+                .handshake(super::livecount_ws(registry.clone()))
+                .await
+                .unwrap();
+            assert_eq!(client.recv().await.unwrap().to_str(), Ok("1"));
+            client.send(Message::pong(b"livecount 0".to_vec())).await;
+            client.send(Message::ping(vec![1; 125])).await;
+            let pong = timeout(Duration::from_secs(2), client.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(pong.is_pong());
+            assert_eq!(pong.as_bytes(), &[1; 125]);
+
+            client.send(payload).await;
+            assert!(timeout(Duration::from_secs(2), client.recv())
+                .await
+                .unwrap()
+                .is_err());
+        }
+    }
 
     #[test]
     fn rejects_missing_or_invalid_livecount_url() {
