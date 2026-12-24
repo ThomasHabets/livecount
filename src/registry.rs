@@ -5,7 +5,7 @@ use std::sync::LazyLock;
 use futures::{pin_mut, select};
 use futures_timer::Delay;
 use futures_util::FutureExt;
-use log::{debug, error, warn};
+use log::{debug, error, info, warn};
 use prometheus::{
     Histogram, IntCounter, IntCounterVec, IntGauge, IntGaugeVec, Registry as PromReg,
 };
@@ -122,25 +122,56 @@ pub enum Request {
 
 type Deadlines = BTreeSet<(Instant, String)>;
 
+/// Pending and Recovering form one throttling episode. A busy page can
+/// alternate between them without logging another entry or exit.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ThrottleState {
+    /// No timer is scheduled. Spending credit alone does not start throttling.
+    #[default]
+    Normal,
+    /// Send the latest count at the earliest time the budget permits.
+    /// Further changes can move this deadline as the audience changes.
+    Pending(Instant),
+    /// The batch was sent. Return to Normal at Page::full_at unless a
+    /// new update spends more credit or requires another pending batch.
+    Recovering,
+}
+
 #[derive(Default)]
 struct Page {
     subscribers: HashSet<u64>,
     // When the token bucket will next be completely full.
     full_at: Option<Instant>,
-    // Earliest time the rate limit allows the pending broadcast.
-    // None when no broadcast is scheduled for this page.
-    deadline: Option<Instant>,
+    throttle: ThrottleState,
     // The last joiner already received the current count.
     initial_recipient: Option<u64>,
 }
 
 impl Page {
-    /// Remove this page's pending broadcast from the shared schedule.
-    /// Rescheduling preserves any debt from earlier broadcasts.
-    fn cancel(&mut self, key: &str, deadlines: &mut Deadlines) {
-        if let Some(at) = self.deadline.take() {
-            deadlines.remove(&(at, key.to_owned()));
-        }
+    /// Log only when crossing the boundary between normal and throttled.
+    fn set_throttle(&mut self, key: &str, next: ThrottleState) {
+        let previous = std::mem::replace(&mut self.throttle, next);
+        let action = match (previous, next) {
+            (ThrottleState::Normal, ThrottleState::Normal) => return,
+            (ThrottleState::Normal, _) => "entered",
+            (_, ThrottleState::Normal) => "left",
+            _ => return,
+        };
+        info!(
+            "Page {key} {action} throttling ({} subscribers)",
+            self.subscribers.len()
+        );
+    }
+
+    /// Remove the current timer before rescheduling or dropping the page.
+    /// Keep the state until we know whether the throttling episode ends.
+    fn cancel(&self, key: &str, deadlines: &mut Deadlines) {
+        let at = match self.throttle {
+            ThrottleState::Normal => return,
+            ThrottleState::Pending(at) => at,
+            ThrottleState::Recovering => self.full_at.expect("recovery requires a refill time"),
+        };
+        deadlines.remove(&(at, key.to_owned()));
     }
 
     /// Queue the current count for each recipient or schedule one retry.
@@ -160,11 +191,16 @@ impl Page {
         let count = self.subscribers.len();
         let recipients = count - usize::from(self.initial_recipient.is_some());
         if recipients == 0 {
+            self.set_throttle(key, ThrottleState::Normal);
             return;
         }
         if let Some(rate) = rate {
             let now = Instant::now();
             let full = self.full_at.unwrap_or(now).max(now);
+            // A request can win the select just as the recovery timer fires.
+            if self.throttle == ThrottleState::Recovering && full == now {
+                self.set_throttle(key, ThrottleState::Normal);
+            }
             let cost = THROTTLE_PERIOD.mul_f64(recipients as f64 / rate.get() as f64);
             // Oversized broadcasts require a full bucket and borrow against
             // future periods. Smaller broadcasts can use partial credit.
@@ -172,10 +208,14 @@ impl Page {
             if full - now > credit {
                 let at = full - credit;
                 deadlines.insert((at, key.to_owned()));
-                self.deadline = Some(at);
+                self.set_throttle(key, ThrottleState::Pending(at));
                 return;
             }
             self.full_at = Some(full + cost);
+            if self.throttle != ThrottleState::Normal {
+                self.set_throttle(key, ThrottleState::Recovering);
+                deadlines.insert((full + cost, key.to_owned()));
+            }
         }
 
         for id in &self.subscribers {
@@ -229,10 +269,16 @@ impl Registry {
             let request = if let Some((at, _)) = deadlines.first() {
                 tokio::select! {
                     _ = tokio::time::sleep_until(*at) => {
-                        let (_, key) = deadlines.pop_first().unwrap();
+                        let key = deadlines.first().unwrap().1.clone();
                         let page = key_map.get_mut(&key).unwrap();
-                        page.deadline = None;
-                        page.publish(&key, &tx_map, rate, &mut deadlines);
+                        match page.throttle {
+                            ThrottleState::Pending(_) => page.publish(&key, &tx_map, rate, &mut deadlines),
+                            ThrottleState::Recovering => {
+                                deadlines.pop_first();
+                                page.set_throttle(&key, ThrottleState::Normal);
+                            }
+                            ThrottleState::Normal => unreachable!("normal pages have no timer"),
+                        }
                         continue;
                     }
                     request = rx.recv() => request,
@@ -311,6 +357,7 @@ impl Registry {
                     let remaining = entry.subscribers.len();
                     if remaining == 0 {
                         entry.cancel(&key, &mut deadlines);
+                        entry.set_throttle(&key, ThrottleState::Normal);
                         key_map.remove(&key);
                         if let Err(err) = PAGE_ACTIVE.remove_label_values(&[&key]) {
                             warn!("Failed to remove page_active for {key}: {err}");
@@ -382,6 +429,38 @@ mod tests {
                     .any(|label| label.name() == "page" && label.value() == page)
             })
             .map(|metric| metric.get_gauge().value())
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn successive_batches_share_one_throttling_episode() {
+        use super::{Deadlines, Page, ThrottleState, THROTTLE_PERIOD};
+        let (tx, mut rx) = tokio::sync::mpsc::channel(4);
+        let senders = std::collections::HashMap::from([(1, tx)]);
+        let mut page = Page::default();
+        page.subscribers.insert(1);
+        let mut deadlines = Deadlines::new();
+        let rate = super::NonZero::new(1);
+        page.publish("batch", &senders, rate, &mut deadlines);
+        assert_eq!(page.throttle, ThrottleState::Normal);
+        assert_eq!(rx.try_recv(), Ok(1));
+
+        for _ in 0..2 {
+            page.publish("batch", &senders, rate, &mut deadlines);
+            assert_eq!(page.throttle, ThrottleState::Pending(page.full_at.unwrap()));
+            assert_eq!(deadlines.len(), 1);
+            assert!(rx.is_empty());
+            tokio::time::advance(THROTTLE_PERIOD).await;
+            page.publish("batch", &senders, rate, &mut deadlines);
+            assert_eq!(page.throttle, ThrottleState::Recovering);
+            assert_eq!(deadlines.len(), 1);
+            assert_eq!(rx.try_recv(), Ok(1));
+        }
+
+        // A request arriving at the recovery deadline can win the select.
+        tokio::time::advance(THROTTLE_PERIOD).await;
+        page.publish("batch", &senders, rate, &mut deadlines);
+        assert_eq!(page.throttle, ThrottleState::Normal);
+        assert!(deadlines.is_empty());
     }
 
     #[tokio::test(start_paused = true)]
