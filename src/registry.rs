@@ -47,6 +47,48 @@ pub static PAGE_ACTIVE: LazyLock<IntGaugeVec> = LazyLock::new(|| {
     metric
 });
 
+static THROTTLE_TRANSITIONS: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let metric = IntCounterVec::new(
+        prometheus::Opts::new(
+            "page_throttle_transitions_total",
+            "Times pages entered or left update throttling.",
+        ),
+        &["transition"],
+    )
+    .expect("failed to create throttle transition counter");
+    for transition in ["entered", "left"] {
+        metric.with_label_values(&[transition]);
+    }
+    REGISTRY.register(Box::new(metric.clone())).unwrap();
+    metric
+});
+
+static PUBLISHES_PREVENTED: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let metric = IntCounterVec::new(
+        prometheus::Opts::new(
+            "page_publishes_prevented_total",
+            "Pending page broadcasts superseded by newer counts.",
+        ),
+        &["page"],
+    )
+    .expect("failed to create prevented publish counter");
+    REGISTRY.register(Box::new(metric.clone())).unwrap();
+    metric
+});
+
+static UPDATES_PREVENTED: LazyLock<IntCounterVec> = LazyLock::new(|| {
+    let metric = IntCounterVec::new(
+        prometheus::Opts::new(
+            "page_updates_prevented_total",
+            "Individual subscriber updates avoided by superseding pending broadcasts.",
+        ),
+        &["page"],
+    )
+    .expect("failed to create prevented update counter");
+    REGISTRY.register(Box::new(metric.clone())).unwrap();
+    metric
+});
+
 pub static TIMEOUTS: LazyLock<IntCounterVec> = LazyLock::new(|| {
     let metric = IntCounterVec::new(
         prometheus::Opts::new("timeouts", "Websocket timeout counter"),
@@ -131,7 +173,11 @@ enum ThrottleState {
     Normal,
     /// Send the latest count at the earliest time the budget permits.
     /// Further changes can move this deadline as the audience changes.
-    Pending(Instant),
+    Pending {
+        at: Instant,
+        // Preserve the original fanout before the next join or departure.
+        recipients: usize,
+    },
     /// The batch was sent. Return to Normal at Page::full_at unless a
     /// new update spends more credit or requires another pending batch.
     Recovering,
@@ -157,6 +203,7 @@ impl Page {
             (_, ThrottleState::Normal) => "left",
             _ => return,
         };
+        THROTTLE_TRANSITIONS.with_label_values(&[action]).inc();
         info!(
             "Page {key} {action} throttling ({} subscribers)",
             self.subscribers.len()
@@ -168,10 +215,28 @@ impl Page {
     fn cancel(&self, key: &str, deadlines: &mut Deadlines) {
         let at = match self.throttle {
             ThrottleState::Normal => return,
-            ThrottleState::Pending(at) => at,
+            ThrottleState::Pending { at, .. } => at,
             ThrottleState::Recovering => self.full_at.expect("recovery requires a refill time"),
         };
         deadlines.remove(&(at, key.to_owned()));
+    }
+
+    /// Only a membership change can supersede a pending broadcast.
+    /// A timer retry delivers that broadcast and does not prevent one.
+    fn publish_change(
+        &mut self,
+        key: &str,
+        senders: &HashMap<u64, mpsc::Sender<u64>>,
+        rate: Option<NonZero<usize>>,
+        deadlines: &mut Deadlines,
+    ) {
+        if let ThrottleState::Pending { recipients, .. } = self.throttle {
+            PUBLISHES_PREVENTED.with_label_values(&[key]).inc();
+            UPDATES_PREVENTED
+                .with_label_values(&[key])
+                .inc_by(recipients as u64);
+        }
+        self.publish(key, senders, rate, deadlines);
     }
 
     /// Queue the current count for each recipient or schedule one retry.
@@ -208,7 +273,7 @@ impl Page {
             if full - now > credit {
                 let at = full - credit;
                 deadlines.insert((at, key.to_owned()));
-                self.set_throttle(key, ThrottleState::Pending(at));
+                self.set_throttle(key, ThrottleState::Pending { at, recipients });
                 return;
             }
             self.full_at = Some(full + cost);
@@ -238,6 +303,7 @@ impl Registry {
     /// Each page has its own budget of `rate` updates per `THROTTLE_PERIOD`
     /// shared across subscribers. Passing `None` disables the corresponding limit.
     pub fn new(max_pages: Option<NonZero<usize>>, rate: Option<NonZero<usize>>) -> Registry {
+        LazyLock::force(&THROTTLE_TRANSITIONS);
         let (tx, rx) = mpsc::channel(CHANNEL_SIZE);
         Registry {
             ch: tx.clone(),
@@ -272,7 +338,7 @@ impl Registry {
                         let key = deadlines.first().unwrap().1.clone();
                         let page = key_map.get_mut(&key).unwrap();
                         match page.throttle {
-                            ThrottleState::Pending(_) => page.publish(&key, &tx_map, rate, &mut deadlines),
+                            ThrottleState::Pending { .. } => page.publish(&key, &tx_map, rate, &mut deadlines),
                             ThrottleState::Recovering => {
                                 deadlines.pop_first();
                                 page.set_throttle(&key, ThrottleState::Normal);
@@ -335,11 +401,15 @@ impl Registry {
                     let count = entry.subscribers.len();
                     Self::set_page_active(&key, count);
                     if !overflow {
+                        if count == 1 {
+                            PUBLISHES_PREVENTED.with_label_values(&[&key]);
+                            UPDATES_PREVENTED.with_label_values(&[&key]);
+                        }
                         tx_map[&id]
                             .try_send(count as u64)
                             .expect("new subscriber channel is empty");
                         entry.initial_recipient = Some(id);
-                        entry.publish(&key, &tx_map, rate, &mut deadlines);
+                        entry.publish_change(&key, &tx_map, rate, &mut deadlines);
                     }
                     if let Err(err) = ch.send(handle).await {
                         warn!("Failed to send handle back during register(): {}", err);
@@ -359,6 +429,13 @@ impl Registry {
                         entry.cancel(&key, &mut deadlines);
                         entry.set_throttle(&key, ThrottleState::Normal);
                         key_map.remove(&key);
+                        if max_pages.is_none() || key != OVERFLOW {
+                            for counter in [&*PUBLISHES_PREVENTED, &*UPDATES_PREVENTED] {
+                                if let Err(err) = counter.remove_label_values(&[&key]) {
+                                    warn!("Failed to remove throttling counter for {key}: {err}");
+                                }
+                            }
+                        }
                         if let Err(err) = PAGE_ACTIVE.remove_label_values(&[&key]) {
                             warn!("Failed to remove page_active for {key}: {err}");
                         }
@@ -366,7 +443,7 @@ impl Registry {
                         Self::set_page_active(&key, remaining);
                         if max_pages.is_none() || key != OVERFLOW {
                             entry.initial_recipient = None;
-                            entry.publish(&key, &tx_map, rate, &mut deadlines);
+                            entry.publish_change(&key, &tx_map, rate, &mut deadlines);
                         }
                     }
                     debug!("After unregister: {} active connections", tx_map.len());
@@ -436,6 +513,9 @@ mod tests {
         use super::{Deadlines, Page, ThrottleState, THROTTLE_PERIOD};
         let (tx, mut rx) = tokio::sync::mpsc::channel(4);
         let senders = std::collections::HashMap::from([(1, tx)]);
+        let entered = super::THROTTLE_TRANSITIONS.with_label_values(&["entered"]);
+        let left = super::THROTTLE_TRANSITIONS.with_label_values(&["left"]);
+        let before = (entered.get(), left.get());
         let mut page = Page::default();
         page.subscribers.insert(1);
         let mut deadlines = Deadlines::new();
@@ -446,7 +526,13 @@ mod tests {
 
         for _ in 0..2 {
             page.publish("batch", &senders, rate, &mut deadlines);
-            assert_eq!(page.throttle, ThrottleState::Pending(page.full_at.unwrap()));
+            assert_eq!(
+                page.throttle,
+                ThrottleState::Pending {
+                    at: page.full_at.unwrap(),
+                    recipients: 1
+                }
+            );
             assert_eq!(deadlines.len(), 1);
             assert!(rx.is_empty());
             tokio::time::advance(THROTTLE_PERIOD).await;
@@ -461,6 +547,9 @@ mod tests {
         page.publish("batch", &senders, rate, &mut deadlines);
         assert_eq!(page.throttle, ThrottleState::Normal);
         assert!(deadlines.is_empty());
+        // Other registry tests may share these process-wide counters.
+        assert!(entered.get() > before.0);
+        assert!(left.get() > before.1);
     }
 
     #[tokio::test(start_paused = true)]
@@ -478,6 +567,12 @@ mod tests {
         assert_eq!(c.ch.try_recv(), Ok(3));
         assert_eq!(d.ch.try_recv(), Ok(4));
         assert_eq!(page_active("busy"), Some(4.0));
+        let prevented = super::PUBLISHES_PREVENTED.with_label_values(&["busy"]);
+        assert_eq!(prevented.get(), 1);
+        assert_eq!(
+            super::UPDATES_PREVENTED.with_label_values(&["busy"]).get(),
+            2
+        );
 
         let mut other = reg.register("quiet").await.unwrap();
         let other2 = reg.register("quiet").await.unwrap();
@@ -511,7 +606,54 @@ mod tests {
         assert_eq!(c.ch.try_recv(), Ok(3));
         advance(Duration::from_secs(10)).await;
         assert!(a.ch.is_empty());
+        assert_eq!(prevented.get(), 1);
+        assert_eq!(
+            super::UPDATES_PREVENTED.with_label_values(&["busy"]).get(),
+            2
+        );
+        assert_eq!(
+            super::PUBLISHES_PREVENTED
+                .with_label_values(&["quiet"])
+                .get(),
+            0
+        );
         for handle in [a, b, c, other, other2] {
+            handle.close().await;
+        }
+        reg.stop().await.unwrap();
+        assert!(!super::REGISTRY
+            .gather()
+            .iter()
+            .filter(|family| matches!(
+                family.name(),
+                "page_publishes_prevented_total" | "page_updates_prevented_total"
+            ))
+            .flat_map(|family| family.get_metric())
+            .flat_map(|metric| metric.get_label())
+            .any(|label| label.value() == "busy"));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn prevented_updates_use_the_superseded_audience() {
+        let reg = Registry::new(None, super::NonZero::new(1));
+        let key = "fanout";
+        let a = reg.register(key).await.unwrap();
+        let b = reg.register(key).await.unwrap();
+        let c = reg.register(key).await.unwrap();
+        let d = reg.register(key).await.unwrap();
+        // The third and fourth joins targeted two and three existing clients.
+        d.close().await;
+        // The departure targeted all three remaining clients.
+        let e = reg.register(key).await.unwrap();
+        assert_eq!(
+            super::PUBLISHES_PREVENTED.with_label_values(&[key]).get(),
+            3
+        );
+        assert_eq!(
+            super::UPDATES_PREVENTED.with_label_values(&[key]).get(),
+            2 + 3 + 3
+        );
+        for handle in [a, b, c, e] {
             handle.close().await;
         }
         reg.stop().await.unwrap();
