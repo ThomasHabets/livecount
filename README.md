@@ -55,7 +55,14 @@ Test page. Not really a health page.
 
 ### /livecount/metrics
 
-Prometheus metrics.
+Prometheus metrics. Use `--max-pages N` to track up to N active pages individually
+(default 10,000). Set N to 0 for unlimited tracking.
+Additional pages share one extra `page_active{page="overflow"}` series
+that counts their active sessions.
+
+Overflow clients receive `0` once and no further count updates. They stay
+in overflow until disconnecting. When a tracked page loses its last client,
+the next new page can use the free slot.
 
 ## TODO
 

@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::num::NonZero;
 use std::sync::LazyLock;
 
 use futures::{pin_mut, select};
@@ -12,6 +13,7 @@ use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::SendError;
 use tokio::time::Duration;
 
+const OVERFLOW: &str = "overflow";
 const CHANNEL_SIZE: usize = 10_000;
 
 pub static REGISTRY: LazyLock<PromReg> = LazyLock::new(PromReg::new);
@@ -123,11 +125,11 @@ pub struct Registry {
 }
 
 impl Registry {
-    pub fn new() -> Registry {
+    pub fn new(max_pages: Option<NonZero<usize>>) -> Registry {
         let (tx, rx) = mpsc::channel(CHANNEL_SIZE);
         Registry {
             ch: tx.clone(),
-            _join: tokio::spawn(async move { Self::main(tx.clone(), rx).await }),
+            _join: tokio::spawn(async move { Self::main(tx.clone(), rx, max_pages).await }),
         }
     }
 
@@ -155,7 +157,11 @@ impl Registry {
         debug!("Sent to all");
     }
 
-    async fn main(tx: mpsc::Sender<Request>, mut rx: mpsc::Receiver<Request>) {
+    async fn main(
+        tx: mpsc::Sender<Request>,
+        mut rx: mpsc::Receiver<Request>,
+        max_pages: Option<NonZero<usize>>,
+    ) {
         let mut tx_map: HashMap<u64, mpsc::Sender<u64>> = HashMap::new();
         let mut key_map: HashMap<String, HashSet<u64>> = HashMap::new();
         let mut current_id = 0;
@@ -166,6 +172,15 @@ impl Registry {
                     REGISTRATIONS.inc();
                     let (ctx, crx) = mpsc::channel(CHANNEL_SIZE);
 
+                    // Page keys are URLs, so the overflow label is distinct.
+                    let overflow = max_pages.is_some_and(|limit| {
+                        let tracked = key_map.len() - usize::from(key_map.contains_key(OVERFLOW));
+                        key == OVERFLOW || (tracked >= limit.get() && !key_map.contains_key(&key))
+                    });
+                    let key = if overflow { OVERFLOW.to_owned() } else { key };
+                    if overflow {
+                        ctx.try_send(0).expect("new subscriber channel is empty");
+                    }
                     let entry = key_map.entry(key.to_owned()).or_default();
                     current_id += 1;
                     let id = current_id;
@@ -184,18 +199,24 @@ impl Registry {
                         tx_map.len()
                     );
 
-                    // Confirm that all this key's subscribers are all there.
-                    let removed: Vec<_> = entry
-                        .extract_if(|id| tx_map.get(id).map(|s| s.is_closed()).unwrap_or(true))
-                        .collect();
-                    for removed in removed {
-                        tx_map.remove(&removed);
+                    // Overflow sessions never broadcast, so avoid scanning the whole group.
+                    if !overflow {
+                        entry.retain(|id| {
+                            if tx_map.get(id).is_some_and(|sender| !sender.is_closed()) {
+                                true
+                            } else {
+                                tx_map.remove(id);
+                                false
+                            }
+                        });
                     }
 
-                    let count = entry.len();
                     TOTAL_ACTIVE.set(i64::try_from(tx_map.len()).unwrap());
+                    let count = entry.len();
                     Self::set_page_active(&key, count);
-                    Self::publish(&tx_map, entry, u64::try_from(count).unwrap()).await;
+                    if !overflow {
+                        Self::publish(&tx_map, entry, u64::try_from(count).unwrap()).await;
+                    }
                     if let Err(err) = ch.send(handle).await {
                         warn!("Failed to send handle back during register(): {}", err);
                     };
@@ -217,7 +238,9 @@ impl Registry {
                         }
                     } else {
                         Self::set_page_active(&key, remaining);
-                        Self::publish(&tx_map, entry, u64::try_from(remaining).unwrap()).await;
+                        if max_pages.is_none() || key != OVERFLOW {
+                            Self::publish(&tx_map, entry, u64::try_from(remaining).unwrap()).await;
+                        }
                     }
                     debug!("After unregister: {} active connections", tx_map.len());
                     TOTAL_ACTIVE.set(i64::try_from(tx_map.len()).unwrap());
@@ -282,8 +305,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn limits_pages_and_sends_overflow_clients_only_zero() {
+        use tokio::sync::mpsc::error::TryRecvError;
+
+        let reg = Registry::new(super::NonZero::new(1));
+        let mut tracked = reg.register("tracked").await.unwrap();
+        assert_eq!(tracked.next().await, Some(1));
+        let mut first = reg.register("extra").await.unwrap();
+        assert_eq!(first.ch.try_recv(), Ok(0));
+        let mut second = reg.register("another").await.unwrap();
+        assert_eq!(second.ch.try_recv(), Ok(0));
+        assert_eq!(page_active("extra"), None);
+        assert_eq!(page_active("another"), None);
+        assert_eq!(page_active("overflow"), Some(2.0));
+        assert_eq!(first.ch.try_recv(), Err(TryRecvError::Empty));
+
+        second.close().await;
+        let same = reg.register("tracked").await.unwrap();
+        assert_eq!(tracked.next().await, Some(2));
+        assert_eq!(page_active("overflow"), Some(1.0));
+        assert_eq!(first.ch.try_recv(), Err(TryRecvError::Empty));
+
+        same.close().await;
+        tracked.close().await;
+        let mut replacement = reg.register("replacement").await.unwrap();
+        assert_eq!(replacement.ch.try_recv(), Ok(1));
+        assert_eq!(page_active("tracked"), None);
+        assert_eq!(first.ch.try_recv(), Err(TryRecvError::Empty));
+        first.close().await;
+        replacement.close().await;
+        reg.stop().await.unwrap();
+        assert_eq!(page_active("overflow"), None);
+
+        let reg = Registry::new(None);
+        let mut first = reg.register("unlimited-first").await.unwrap();
+        let mut second = reg.register("unlimited-second").await.unwrap();
+        assert_eq!(first.ch.try_recv(), Ok(1));
+        assert_eq!(second.ch.try_recv(), Ok(1));
+        first.close().await;
+        second.close().await;
+        reg.stop().await.unwrap();
+    }
+
+    #[tokio::test]
     async fn removes_and_recreates_page_gauge() {
-        let reg = Registry::new();
+        let reg = Registry::new(None);
         let page = "gauge-lifecycle";
         let mut first = reg.register(page).await.unwrap();
         assert_eq!(first.next().await, Some(1));
@@ -309,7 +375,7 @@ mod tests {
 
     #[tokio::test]
     async fn it_works() {
-        let reg = Registry::new();
+        let reg = Registry::new(None);
         let mut h1 = reg.register("foo").await.unwrap();
         assert_eq!(1, h1.next().await.unwrap());
         reg.stop().await.unwrap();
@@ -317,8 +383,8 @@ mod tests {
 
     #[tokio::test]
     async fn can_create_multiple_registries() {
-        let reg1 = Registry::new();
-        let reg2 = Registry::new();
+        let reg1 = Registry::new(None);
+        let reg2 = Registry::new(None);
 
         reg1.stop().await.unwrap();
         reg2.stop().await.unwrap();

@@ -423,7 +423,7 @@ mod tests {
         let (control_tx, control_rx) = StdUnixDatagram::pair().unwrap();
         control_rx.set_nonblocking(true).unwrap();
         let control_rx = tokio::net::UnixDatagram::from_std(control_rx).unwrap();
-        let routes = crate::filters::livecount(std::sync::Arc::new(crate::Registry::new()));
+        let routes = crate::filters::livecount(std::sync::Arc::new(crate::Registry::new(None)));
         let task = tokio::spawn(crate::server::run(routes, super::incoming(control_rx)));
 
         let result = tokio::time::timeout(std::time::Duration::from_secs(5), async {

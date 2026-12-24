@@ -55,6 +55,10 @@ struct Opt {
     /// Change the Unix socket mode after binding, parsed as octal.
     #[arg(long, value_parser = parse_octal_mode, requires = "unix_listen")]
     unix_listen_mode: Option<u32>,
+
+    /// Track up to N active pages individually, plus one overflow series. Use 0 for unlimited.
+    #[arg(long, value_name = "N", default_value_t = 10_000)]
+    max_pages: usize,
 }
 
 fn parse_octal_mode(value: &str) -> std::result::Result<u32, String> {
@@ -141,7 +145,7 @@ async fn main() -> Result<()> {
         .init();
     info!("Running");
 
-    let reg = Arc::new(Registry::new());
+    let reg = Arc::new(Registry::new(std::num::NonZero::new(opt.max_pages)));
     let api = filters::livecount(reg.clone())
         .or(warp::path!("livecount" / "metrics").and_then(metrics_handler));
     let routes = api.with(warp::log("livecount"));
@@ -204,7 +208,20 @@ async fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_octal_mode;
+    use super::{parse_octal_mode, Opt};
+    use clap::Parser;
+
+    #[test]
+    fn parses_page_limit() {
+        assert_eq!(
+            Opt::try_parse_from(["livecount"]).unwrap().max_pages,
+            10_000
+        );
+        for n in ["0", "42"] {
+            let opt = Opt::try_parse_from(["livecount", "--max-pages", n]).unwrap();
+            assert_eq!(opt.max_pages, n.parse::<usize>().unwrap());
+        }
+    }
 
     #[test]
     fn parses_unix_socket_mode_as_octal() {
