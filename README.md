@@ -47,6 +47,14 @@ prepend to reads from that descriptor:
 
 `--unix-listen-mode` is parsed as octal, matching normal `chmod` input.
 
+When `--unix-listen-mode` is given, the socket is created with no permissions,
+and is only opened up to the requested mode after the group has been set, so
+it is never accessible to anyone else in between. Without it the socket gets
+the umask default.
+
+Keep the socket in a directory that only trusted users can write to. Anyone who
+can write to the directory can replace the socket and receive the handoffs.
+
 ## URLs
 
 ### /livecount/health

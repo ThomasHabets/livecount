@@ -167,19 +167,9 @@ async fn main() -> Result<()> {
         .unix_listen
         .as_ref()
         .map(|path| {
-            let listener = handoff::bind(path)
-                .with_context(|| format!("failed to bind Unix socket {}", path.display()))?;
-            handoff::configure_socket_path(
-                path,
-                opt.unix_listen_group.as_deref(),
-                opt.unix_listen_mode,
-            )
-            .with_context(|| {
-                format!(
-                    "failed to configure Unix socket group or mode for {}",
-                    path.display()
-                )
-            })?;
+            let listener =
+                handoff::bind(path, opt.unix_listen_group.as_deref(), opt.unix_listen_mode)
+                    .with_context(|| format!("failed to bind Unix socket {}", path.display()))?;
             Ok::<_, anyhow::Error>((path.clone(), listener))
         })
         .transpose()?;

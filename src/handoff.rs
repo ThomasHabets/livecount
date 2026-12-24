@@ -88,26 +88,113 @@ impl<T: AsyncWrite + Unpin> AsyncWrite for PrefixedIo<T> {
     }
 }
 
-pub fn bind(path: impl AsRef<Path>) -> io::Result<UnixDatagram> {
-    let path = path.as_ref();
-    match UnixDatagram::bind(path) {
-        Ok(socket) => Ok(socket),
-        Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
-            remove_stale_socket(path)?;
-            UnixDatagram::bind(path)
-        }
-        Err(err) => Err(err),
-    }
-}
-
-pub fn configure_socket_path(
+/// Bind the handoff socket and apply the requested group and mode.
+///
+/// When a mode is requested, the socket file is created with no permissions
+/// at all, and is only opened up to the final mode once the group has been
+/// set. There is therefore no window where the socket is accessible to anyone
+/// it shouldn't be. Without a mode, the socket gets the umask default, as
+/// with any other bind.
+///
+/// Neither the group nor the mode change follows symlinks, so replacing the
+/// socket path can't redirect them to another file.
+pub fn bind(
     path: impl AsRef<Path>,
     group: Option<&str>,
     mode: Option<u32>,
-) -> io::Result<()> {
+) -> io::Result<UnixDatagram> {
     let path = path.as_ref();
-    if let Some(group) = group {
-        chgrp(path, group)?;
+    // Resolve the group before creating anything on disk.
+    let gid = group.map(group_to_gid).transpose()?;
+    let restrict = mode.is_some();
+
+    let socket = match bind_new(path, restrict) {
+        Ok(socket) => socket,
+        Err(err) if err.kind() == io::ErrorKind::AddrInUse => {
+            remove_stale_socket(path)?;
+            bind_new(path, restrict)?
+        }
+        Err(err) => return Err(err),
+    };
+
+    if let Err(err) = configure_socket_path(path, gid, mode) {
+        // Don't leave a half configured socket behind. With mode 000 it could
+        // not even be probed for staleness on the next start.
+        if let Err(rm_err) = fs::remove_file(path) {
+            warn!(
+                "failed to remove Unix socket {} after error: {rm_err}",
+                path.display()
+            );
+        }
+        return Err(err);
+    }
+
+    socket.set_nonblocking(true)?;
+    UnixDatagram::from_std(socket)
+}
+
+/// Create a datagram socket and bind it to `path`.
+///
+/// If `restrict` is set, the socket file is created with mode 000.
+fn bind_new(path: &Path, restrict: bool) -> io::Result<StdUnixDatagram> {
+    let socket = StdUnixDatagram::unbound()?;
+    if restrict {
+        // On Linux the mode of the socket file created by bind() is the mode
+        // of the socket inode, masked by umask. Clearing it before bind means
+        // the file never exists with wider permissions.
+        //
+        // SAFETY: fchmod is called on a valid descriptor owned by `socket`.
+        let ret = unsafe { libc::fchmod(socket.as_raw_fd(), 0) };
+        if ret < 0 {
+            return Err(io::Error::last_os_error());
+        }
+    }
+
+    // SAFETY: sockaddr_un is plain data, for which all zeroes is valid.
+    let mut addr: libc::sockaddr_un = unsafe { mem::zeroed() };
+    addr.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let bytes = path.as_os_str().as_bytes();
+    if bytes.contains(&0) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path contains an interior NUL byte",
+        ));
+    }
+    // Leave room for the terminating NUL.
+    if bytes.len() >= addr.sun_path.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "path is too long for a Unix socket address",
+        ));
+    }
+    for (dst, src) in addr.sun_path.iter_mut().zip(bytes) {
+        *dst = *src as libc::c_char;
+    }
+
+    // SAFETY: addr is a fully initialized, NUL terminated sockaddr_un, and the
+    // length passed is its size.
+    let ret = unsafe {
+        libc::bind(
+            socket.as_raw_fd(),
+            ptr::addr_of!(addr).cast(),
+            mem::size_of::<libc::sockaddr_un>() as libc::socklen_t,
+        )
+    };
+    if ret < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(socket)
+}
+
+fn configure_socket_path(
+    path: &Path,
+    gid: Option<libc::gid_t>,
+    mode: Option<u32>,
+) -> io::Result<()> {
+    // Group first, so that the group bits of the mode never apply to the
+    // wrong group.
+    if let Some(gid) = gid {
+        chgrp(path, gid)?;
     }
     if let Some(mode) = mode {
         chmod(path, mode)?;
@@ -239,12 +326,12 @@ fn remove_stale_socket(path: &Path) -> io::Result<()> {
     }
 }
 
-fn chgrp(path: &Path, group: &str) -> io::Result<()> {
+fn chgrp(path: &Path, gid: libc::gid_t) -> io::Result<()> {
     let path = path_to_cstring(path)?;
-    let gid = group_to_gid(group)?;
 
     // SAFETY: path is a valid C string. uid -1 means leave owner unchanged.
-    let ret = unsafe { libc::chown(path.as_ptr(), !0 as libc::uid_t, gid) };
+    // lchown does not follow symlinks.
+    let ret = unsafe { libc::lchown(path.as_ptr(), !0 as libc::uid_t, gid) };
     if ret < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -256,7 +343,16 @@ fn chmod(path: &Path, mode: u32) -> io::Result<()> {
     let path = path_to_cstring(path)?;
 
     // SAFETY: path is a valid C string and mode came from CLI parsing.
-    let ret = unsafe { libc::chmod(path.as_ptr(), mode as libc::mode_t) };
+    // AT_SYMLINK_NOFOLLOW makes this fail, instead of changing the target, if
+    // the path is a symlink.
+    let ret = unsafe {
+        libc::fchmodat(
+            libc::AT_FDCWD,
+            path.as_ptr(),
+            mode as libc::mode_t,
+            libc::AT_SYMLINK_NOFOLLOW,
+        )
+    };
     if ret < 0 {
         return Err(io::Error::last_os_error());
     }
@@ -362,7 +458,7 @@ mod tests {
     use std::fs;
     use std::io::Write;
     use std::net::{TcpListener, TcpStream as StdTcpStream};
-    use std::os::unix::fs::FileTypeExt;
+    use std::os::unix::fs::{FileTypeExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
     use std::os::unix::net::UnixDatagram as StdUnixDatagram;
     use std::path::{Path, PathBuf};
@@ -370,7 +466,7 @@ mod tests {
 
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-    use super::{bind, receive_handoff, CmsgSpace, PrefixedIo, CMSG_SPACE_FD};
+    use super::{bind, bind_new, chmod, receive_handoff, CmsgSpace, PrefixedIo, CMSG_SPACE_FD};
 
     static NEXT_SOCKET: AtomicUsize = AtomicUsize::new(0);
     const CMSG_SPACE_THREE_FDS: usize = unsafe {
@@ -515,7 +611,7 @@ mod tests {
         let stale = StdUnixDatagram::bind(&path).unwrap();
         drop(stale);
 
-        let socket = bind(&path).unwrap();
+        let socket = bind(&path, None, None).unwrap();
         drop(socket);
 
         cleanup_socket_path(&path);
@@ -527,7 +623,7 @@ mod tests {
         cleanup_socket_path(&path);
 
         let active = StdUnixDatagram::bind(&path).unwrap();
-        let err = match bind(&path) {
+        let err = match bind(&path, None, None) {
             Ok(_) => panic!("bind unexpectedly replaced an active socket"),
             Err(err) => err,
         };
@@ -537,6 +633,66 @@ mod tests {
 
         drop(active);
         cleanup_socket_path(&path);
+    }
+
+    #[tokio::test]
+    async fn bind_applies_requested_mode() {
+        let path = temp_socket_path("mode");
+        cleanup_socket_path(&path);
+
+        let socket = bind(&path, None, Some(0o620)).unwrap();
+        assert_eq!(mode_of(&path), 0o620);
+        drop(socket);
+
+        cleanup_socket_path(&path);
+    }
+
+    #[test]
+    fn restricted_socket_is_created_without_permissions() {
+        let path = temp_socket_path("restricted");
+        cleanup_socket_path(&path);
+
+        let socket = bind_new(&path, true).unwrap();
+        assert_eq!(mode_of(&path), 0);
+        drop(socket);
+
+        cleanup_socket_path(&path);
+    }
+
+    #[tokio::test]
+    async fn bind_cleans_up_socket_when_group_change_fails() {
+        // Only root may give a file away to an arbitrary group.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let path = temp_socket_path("badgroup");
+        cleanup_socket_path(&path);
+
+        // A numeric group that this process is almost certainly not in.
+        assert!(bind(&path, Some("2147483000"), Some(0o660)).is_err());
+        assert!(fs::symlink_metadata(&path).is_err());
+    }
+
+    #[test]
+    fn chmod_does_not_follow_symlinks() {
+        let target = temp_socket_path("chmod-target");
+        let link = temp_socket_path("chmod-link");
+        cleanup_socket_path(&target);
+        cleanup_socket_path(&link);
+
+        fs::write(&target, b"").unwrap();
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        assert!(chmod(&link, 0o666).is_err());
+        assert_eq!(mode_of(&target), 0o600);
+
+        cleanup_socket_path(&link);
+        cleanup_socket_path(&target);
+    }
+
+    fn mode_of(path: &Path) -> u32 {
+        fs::symlink_metadata(path).unwrap().permissions().mode() & 0o7777
     }
 
     fn tcp_pair() -> (StdTcpStream, StdTcpStream) {
