@@ -474,7 +474,7 @@ mod tests {
         use tokio::time::{timeout, Duration};
         use warp::ws::Message;
 
-        let registry = std::sync::Arc::new(super::Registry::new(None));
+        let registry = std::sync::Arc::new(super::Registry::new(None, None));
         for payload in [Message::text("x"), Message::binary(vec![1])] {
             let mut client = warp::test::ws()
                 .path("/livecount/ws?l=https://example.org/limits")

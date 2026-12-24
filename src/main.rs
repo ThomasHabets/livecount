@@ -59,6 +59,10 @@ struct Opt {
     /// Track up to N active pages individually, plus one overflow series. Use 0 for unlimited.
     #[arg(long, value_name = "N", default_value_t = 10_000)]
     max_pages: usize,
+
+    /// Sustained count updates per page per second across subscribers, excluding initial counts. Use 0 for unlimited.
+    #[arg(long, value_name = "N", default_value_t = 1_000)]
+    max_updates_per_second: usize,
 }
 
 fn parse_octal_mode(value: &str) -> std::result::Result<u32, String> {
@@ -145,7 +149,10 @@ async fn main() -> Result<()> {
         .init();
     info!("Running");
 
-    let reg = Arc::new(Registry::new(std::num::NonZero::new(opt.max_pages)));
+    let reg = Arc::new(Registry::new(
+        std::num::NonZero::new(opt.max_pages),
+        std::num::NonZero::new(opt.max_updates_per_second),
+    ));
     let api = filters::livecount(reg.clone())
         .or(warp::path!("livecount" / "metrics").and_then(metrics_handler));
     let routes = api.with(warp::log("livecount"));
@@ -200,6 +207,20 @@ async fn main() -> Result<()> {
 mod tests {
     use super::{parse_octal_mode, Opt};
     use clap::Parser;
+
+    #[test]
+    fn parses_update_budget() {
+        assert_eq!(
+            Opt::try_parse_from(["livecount"])
+                .unwrap()
+                .max_updates_per_second,
+            1_000
+        );
+        for n in ["0", "25"] {
+            let opt = Opt::try_parse_from(["livecount", "--max-updates-per-second", n]).unwrap();
+            assert_eq!(opt.max_updates_per_second, n.parse::<usize>().unwrap());
+        }
+    }
 
     #[test]
     fn parses_page_limit() {

@@ -55,6 +55,21 @@ the umask default.
 Keep the socket in a directory that only trusted users can write to. Anyone who
 can write to the directory can replace the socket and receive the handoffs.
 
+## Count updates
+
+`--max-updates-per-second N` sets a sustained budget per page across all
+subscribers (default 1,000). Set N to 0 to send every change immediately.
+New subscribers always get their first count immediately. Initial counts
+and WebSocket control frames are exempt.
+
+Each page can spend up to one second of credit on immediate updates.
+When credit runs low, livecount combines changes and sends the latest
+count once enough credit returns, even if no further changes occur.
+A broadcast larger than the budget goes out together and uses future
+credit. For example, at 1,000 updates per second, a busy page with 5,000
+recipients can broadcast roughly once every five seconds. Idle pages
+send no periodic counts. Prometheus gauges update immediately.
+
 ## URLs
 
 ### /livecount/health

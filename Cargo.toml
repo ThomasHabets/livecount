@@ -30,5 +30,6 @@ warp = { version = "0.4", features = ["websocket"] }
 overflow-checks = true
 
 [dev-dependencies]
+tokio = { version = "1", features = ["test-util"] }
 warp = { version = "0.4", features = ["test"] }
 tokio-tungstenite = "0.29"
